@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 import { createMonitoringPlugin, MonitoringPluginBase } from "../../lib/MonitoringPlugin.js"
 
@@ -14,6 +15,11 @@ const execFileAsync = promisify(execFile)
 //   supabase  a cloud project, read through GoTrue's admin API with the service
 //             key. There is no audit log to read from there, only each user's
 //             last sign-in, so `logins` counts people, and `loginsArePeople` says so.
+//   d1        a Cloudflare D1 database with Better Auth tables, read over the
+//             Cloudflare API. Sign-ups are user rows, logins are session rows.
+//             The token comes from tokenFile, CLOUDFLARE_API_TOKEN_FILE or
+//             CLOUDFLARE_API_TOKEN, so it stays out of the agent config. D1 Read
+//             on the account is enough.
 //
 // Windows are counted fresh on every report, so a restart can't lose or double
 // anything. Emails are masked here, before they leave the host: a group share
@@ -21,7 +27,7 @@ const execFileAsync = promisify(execFile)
 
 interface ActivitySource {
   name: string
-  kind?: "postgres" | "supabase"
+  kind?: "postgres" | "supabase" | "d1"
   uniqueId?: string
   // postgres
   database?: string
@@ -29,6 +35,13 @@ interface ActivitySource {
   // supabase
   url?: string
   serviceKey?: string
+  // d1
+  accountId?: string
+  databaseId?: string
+  tokenFile?: string
+  // SQL condition on "user" (alias u) for people who count, e.g. leaving out
+  // Better Auth anonymous guests. Trusted: it comes from the agent's own config.
+  userFilter?: string
 }
 
 interface AppActivityConfig {
@@ -169,6 +182,50 @@ async function collectSupabase(src: ActivitySource, timeout: number) {
   return summariseUsers(list)
 }
 
+// Two statements in one request; D1 answers each in turn. Timestamps are
+// Better Auth's ISO-8601 text, so a string compare against the cutoff works.
+// ponytail: Better Auth deletes sessions once they expire (7 days by default), so
+// logins older than that undercount. Log sign-ins to a table if d30 matters.
+export function d1Sql(src: ActivitySource): string {
+  const who = src.userFilter ? `(${src.userFilter})` : "1=1"
+  const since = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')`
+  return `select count(*) as users from "user" u where ${who};
+select u."createdAt" as at, 'user_signedup' as action, u.email as who,
+       (select a."providerId" from account a where a."userId" = u.id order by a."createdAt" limit 1) as provider
+  from "user" u where u."createdAt" >= ${since} and ${who}
+union all
+select s."createdAt", 'login', u.email, null
+  from session s join "user" u on u.id = s."userId" where s."createdAt" >= ${since} and ${who}`
+}
+
+async function d1Token(src: ActivitySource): Promise<string> {
+  const file = src.tokenFile || process.env.CLOUDFLARE_API_TOKEN_FILE
+  const token = file ? (await readFile(file, "utf8")).trim() : process.env.CLOUDFLARE_API_TOKEN
+  if (!token) throw new Error("no Cloudflare token: set tokenFile or CLOUDFLARE_API_TOKEN_FILE")
+  return token
+}
+
+export async function collectD1(src: ActivitySource, timeout: number) {
+  if (!src.accountId || !src.databaseId) throw new Error("source needs accountId and databaseId")
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${src.accountId}/d1/database/${src.databaseId}/query`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await d1Token(src)}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ sql: d1Sql(src) }),
+      signal: AbortSignal.timeout(timeout),
+    },
+  )
+  const json = (await res.json().catch(() => null)) as any
+  if (!res.ok || !json?.success) {
+    const why = json?.errors?.map((e: any) => e?.message).join("; ") || `HTTP ${res.status}`
+    throw new Error(`D1 query failed: ${why}`)
+  }
+  const [count, events] = json.result || []
+  if (!count?.results || !events?.results) throw new Error("D1 answered without both result sets")
+  return summariseAudit(Number(count.results[0]?.users) || 0, events.results)
+}
+
 export function sourceUid(src: ActivitySource): string {
   return src.uniqueId || `activity-${src.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`
 }
@@ -183,7 +240,12 @@ export function createAppActivityPlugin() {
       const uid = sourceUid(src)
       const head = { kind: "appactivity", name: src.name, source: src.kind || "postgres" }
       try {
-        const body = src.kind === "supabase" ? await collectSupabase(src, timeout) : await collectPostgres(src, timeout)
+        const body =
+          src.kind === "supabase"
+            ? await collectSupabase(src, timeout)
+            : src.kind === "d1"
+              ? await collectD1(src, timeout)
+              : await collectPostgres(src, timeout)
         await plugin.send({ ...head, reachable: true, ...body, timestamp: Date.now() }, uid)
       } catch (e: any) {
         await plugin.send({ ...head, reachable: false, error: String(e?.message || e).slice(0, 200), timestamp: Date.now() }, uid)
@@ -204,7 +266,7 @@ export function createAppActivityPlugin() {
   return createMonitoringPlugin(
     "appactivity",
     "appactivity",
-    "Sign-ups and logins for apps on Supabase, self-hosted or cloud",
+    "Sign-ups and logins for apps on Supabase (self-hosted or cloud) or Cloudflare D1",
     async () => {},
     monitorFn,
     refreshFn,
