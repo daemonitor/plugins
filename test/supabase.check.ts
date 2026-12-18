@@ -12,7 +12,7 @@ node_memory_MemTotal_bytes 4000
 node_memory_MemAvailable_bytes 1000
 pg_stat_database_num_backends{datname="postgres"} 12
 pg_stat_database_num_backends{datname="template1"} 0
-pg_settings_max_connections 60
+max_connections_connection_count{service_type="postgresql",server="localhost:5432"} 60
 pg_up NaN
 `
 const samples = parseProm(text)
