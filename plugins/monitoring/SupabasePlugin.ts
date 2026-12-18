@@ -101,7 +101,8 @@ export function pickMetrics(samples: PromSample[]) {
     memPct: pct(memTotal != null && memAvail != null ? memTotal - memAvail : null, memTotal),
     load1: sum("node_load1"),
     connections: sum("pg_stat_database_num_backends"),
-    maxConnections: sum("pg_settings_max_connections"),
+    // Checked against a live project on 2026-12-18; pg_settings_max_connections is not served.
+    maxConnections: sum("max_connections_connection_count"),
     dbSizeBytes: sum("pg_database_size_bytes"),
   }
 }
