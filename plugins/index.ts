@@ -22,6 +22,7 @@ import { createSupabasePlugin } from "./monitoring/SupabasePlugin.js"
 import { createIndexingPlugin } from "./monitoring/IndexingPlugin.js"
 import { createWorkspacePlugin } from "./monitoring/WorkspacePlugin.js"
 import { createCameraPlugin } from "./monitoring/CameraPlugin.js"
+import { createForgePlugin } from "./monitoring/ForgePlugin.js"
 
 // In future, implement other plugin factory functions using the same pattern
 // import { createOSPlugin } from "./monitoring/OSPlugin.js"
@@ -57,6 +58,7 @@ export default {
     Indexing: createIndexingPlugin,
     Workspace: createWorkspacePlugin,
     Camera: createCameraPlugin,
+    Forge: createForgePlugin,
     // CloudflarePlugin: createCloudflarePlugin,
     // EwelinkPlugin: createEwelinkPlugin,
     // MongoDBPlugin: createMongoDBPlugin,
