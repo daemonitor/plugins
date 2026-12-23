@@ -29,7 +29,6 @@ import { createForgePlugin } from "./monitoring/ForgePlugin.js"
 // import { createMongoDBPlugin } from "./monitoring/MongoDBPlugin.js"
 // import { createWebsitePlugin } from "./monitoring/WebsitePlugin.js"
 // import { createCloudflarePlugin } from "./monitoring/CloudflarePlugin.js"
-// import { createEwelinkPlugin } from "./monitoring/EwelinkPlugin.js"
 
 // Export factory functions to create plugin instances.
 // (Keys are display-only; the manager activates a plugin when its getName()
@@ -60,7 +59,6 @@ export default {
     Camera: createCameraPlugin,
     Forge: createForgePlugin,
     // CloudflarePlugin: createCloudflarePlugin,
-    // EwelinkPlugin: createEwelinkPlugin,
     // MongoDBPlugin: createMongoDBPlugin,
     // OSPlugin: createOSPlugin,
     // WebsitePlugin: createWebsitePlugin,

@@ -35,7 +35,6 @@
     "test",
     "scripts",
     "plugins/monitoring/CloudflarePlugin.ts",
-    "plugins/monitoring/EwelinkPlugin.ts",
     "plugins/monitoring/MongoDBPlugin.ts"
   ],
 }
