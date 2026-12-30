@@ -1,6 +1,6 @@
 // Run: bun test/supabase.check.ts
 import assert from "node:assert/strict"
-import { collectProject, foldAdvisors, foldBackups, parseProm, pickMetrics } from "../plugins/monitoring/SupabasePlugin.ts"
+import { collectProject, foldDatabase, foldTraffic, foldAdvisors, foldBackups, parseProm, pickMetrics } from "../plugins/monitoring/SupabasePlugin.ts"
 
 const text = `# HELP node_filesystem_size_bytes Filesystem size in bytes.
 # TYPE node_filesystem_size_bytes gauge
@@ -34,6 +34,13 @@ assert.equal(pickMetrics([]).diskPct, null)
 const cpu = pickMetrics(parseProm('node_cpu_seconds_total{cpu="0",mode="idle"} 90.5\nnode_cpu_seconds_total{cpu="0",mode="iowait"} 1\nnode_cpu_seconds_total{cpu="0",mode="user"} 8.5\n'))
 assert.deepEqual([cpu.cpuTotalSec, cpu.cpuIdleSec, m.cpuTotalSec], [100, 91.5, null])
 
+const disk = pickMetrics(parseProm('node_disk_read_bytes_total{device="nvme1n1"} 5\nnode_disk_read_bytes_total{device="nvme1n1p1"} 5\nnode_network_receive_bytes_total{device="lo"} 9\nnode_network_receive_bytes_total{device="ens5"} 7\n'))
+assert.deepEqual([disk.diskReadTotal, disk.netInTotal, disk.cpus], [5, 7, null])
+
+const hour = foldTraffic([{ k: "slot", a: "rest", b: "3300", n: "4", bad: 1, took: 10 }, { k: "slot", a: "odd", b: "0", n: "1", bad: 0, took: null }, { k: "auth", a: "user_signedup", b: "", n: "2" }], 3600, 1)
+assert.deepEqual([hour.services[0].slots[11], hour.services[0].bad, hour.services.at(-1)!.name, hour.auth.signups], [4, 1, "other", 2])
+assert.deepEqual(foldDatabase([{ tables: '[{"schema":"cron","name":"runs","bytes":3}]', total: "9", cache_hit: "99.9" }], null, 1), { at: 1, totalBytes: 9, cacheHitPct: 99.9, tables: [{ name: "cron.runs", bytes: 3 }], queries: null })
+
 const lint = (name: string, level: string, table: string) => ({ name, title: name, level, categories: ["SECURITY"], metadata: { type: "table", name: table } })
 assert.deepEqual(foldAdvisors([lint("mutable", "WARN", "f"), lint("rls", "ERROR", "a"), lint("rls", "ERROR", "b"), lint("note", "INFO", "c")], 5).findings.map((f: any) => [f.name, f.count, f.items]), [["rls", 2, ["a", "b"]], ["mutable", 1, ["f"]]])
 assert.equal(foldBackups({ backups: [{ status: "FAILED", inserted_at: "2026-12-27T00:00:00Z" }] }, 1).last, null)
@@ -44,10 +51,11 @@ globalThis.fetch = (async (url: any) => {
   const u = String(url)
   if (u.endsWith("/analytics/metrics")) return new Response(refuse ? "" : text, { status: refuse ? 403 : 200 })
   if (u.includes("/health")) return Response.json([{ name: "db", status: "ACTIVE_HEALTHY" }])
-  if (u.endsWith("/security") || u.endsWith("/backups")) return new Response("", { status: 403 })
+  if (u.endsWith("/security") || u.endsWith("/backups") || u.endsWith("/read-only") || u.includes("/logs?")) return new Response("", { status: 403 })
   return Response.json({ status: "ACTIVE_HEALTHY", name: "shop" })
 }) as any
-const got = await collectProject({ ref: "abc", accessToken: "t" }, {}, true)
+const got = await collectProject({ ref: "abc", accessToken: "t" }, {}, true, true)
+assert.deepEqual([got.traffic.gap, got.database.gap], ["permission", "permission"])
 assert.deepEqual([got.metrics.diskPct, got.services[0].healthy, got.errors, got.advisors.gap, got.backup.gap], [75, true, [], "permission", "permission"])
 refuse = true
 const without = await collectProject({ ref: "abc", accessToken: "t" }, {})
