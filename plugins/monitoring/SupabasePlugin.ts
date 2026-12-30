@@ -7,10 +7,12 @@ import { createMonitoringPlugin, MonitoringPluginBase } from "../../lib/Monitori
 //
 //   accessToken  Management API (api.supabase.com). Project status, which is
 //                the only place "paused" shows up, and per-service health for
-//                db, auth, rest, realtime, storage and the pooler. A personal
-//                access token covers every project in ITS account.
-//   serviceKey   The project's own Prometheus endpoint. Disk, memory,
-//                connections and database size. Scoped to one project.
+//                db, auth, rest, realtime, storage and the pooler. The same
+//                token also reads CPU, memory, disk and connections (its Logs
+//                permission) and, hourly, the security advisor (Advisors) and
+//                the newest backup (Backups). Read only is enough for all four.
+//   serviceKey   The project's secret key, for those figures without a token.
+//                It bypasses row level security, so prefer the token.
 //
 // Projects are listed one by one and each may carry its own accessToken,
 // because the projects one agent watches routinely sit in different Supabase
@@ -94,12 +96,18 @@ export function pickMetrics(samples: PromSample[]) {
   const memTotal = sum("node_memory_MemTotal_bytes")
   const memAvail = sum("node_memory_MemAvailable_bytes")
 
+  const cpu = all("node_cpu_seconds_total")
+  const seconds = (rows: PromSample[]) => Math.round(rows.reduce((n, s) => n + s.value, 0) * 100) / 100
+
   return {
     diskTotalBytes: diskTotal,
     diskUsedBytes: diskUsed,
     diskPct: pct(diskUsed, diskTotal),
     memPct: pct(memTotal != null && memAvail != null ? memTotal - memAvail : null, memTotal),
     load1: sum("node_load1"),
+    // Running totals since boot. The server turns two reports into a percentage.
+    cpuTotalSec: cpu.length ? seconds(cpu) : null,
+    cpuIdleSec: cpu.length ? seconds(cpu.filter((s) => s.labels.mode === "idle" || s.labels.mode === "iowait")) : null,
     connections: sum("pg_stat_database_num_backends"),
     // Checked against a live project on 2026-12-18; pg_settings_max_connections is not served.
     maxConnections: sum("max_connections_connection_count"),
@@ -107,16 +115,45 @@ export function pickMetrics(samples: PromSample[]) {
   }
 }
 
+/** Supabase's security findings, one row per check, errors first. INFO is left out. */
+export function foldAdvisors(lints: any, at: number) {
+  const groups = new Map<string, any>()
+  for (const l of Array.isArray(lints) ? lints : []) {
+    if (l?.level !== "ERROR" && l?.level !== "WARN") continue
+    if (Array.isArray(l.categories) && !l.categories.includes("SECURITY")) continue
+    const g = groups.get(l.name) || { name: String(l.name), title: String(l.title || l.name).slice(0, 120), level: l.level, count: 0, type: l.metadata?.type, items: [] }
+    g.count++
+    if (l.level === "ERROR") g.level = "ERROR"
+    if (l.metadata?.name && g.items.length < 5) g.items.push(String(l.metadata.name).slice(0, 80))
+    groups.set(l.name, g)
+  }
+  const findings = [...groups.values()].sort((a, b) => (a.level === b.level ? b.count - a.count : a.level === "ERROR" ? -1 : 1))
+  return { at, findings: findings.slice(0, 40) }
+}
+
+/** The newest finished backup, daily or physical. `last` is null where the plan has none. */
+export function foldBackups(r: any, at: number) {
+  const times = (Array.isArray(r?.backups) ? r.backups : []).filter((b: any) => b.status === "COMPLETED").map((b: any) => Date.parse(b.inserted_at))
+  times.push(Number(r?.physical_backup_data?.latest_physical_backup_date_unix) * 1000)
+  const last = Math.max(0, ...times.filter(Number.isFinite))
+  return { at, last: last || null, pitr: r?.pitr_enabled === true }
+}
+
+/** What a refused optional call means: the token lacks the permission (403), or the project has no such data (400, 402, 404). */
+const gapOf = (e: any) => (e?.status === 403 ? "permission" : [400, 402, 404].includes(e?.status) ? "unavailable" : null)
+
 async function get(url: string, headers: Record<string, string>, timeout: number): Promise<Response> {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeout) })
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}${new URL(url).pathname}`)
+  if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status} from ${new URL(url).host}${new URL(url).pathname}`), { status: res.status })
   return res
 }
 
-export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig): Promise<any> {
+/** `slow`: also ask for the security advisor and backups. The server keeps the last answer in between. */
+export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig, slow = false): Promise<any> {
   const token = p.accessToken || cfg.accessToken
   const timeout = cfg.requestTimeout ?? DEFAULTS.requestTimeout
-  const base = { kind: "supabase", ref: p.ref, name: p.name || p.ref, timestamp: Date.now() }
+  const now = Date.now()
+  const base = { kind: "supabase", ref: p.ref, name: p.name || p.ref, timestamp: now }
   if (!token && !p.serviceKey) {
     return { ...base, reachable: false, error: "supabase project needs an accessToken or a serviceKey" }
   }
@@ -126,7 +163,7 @@ export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig): P
   const skipped = Promise.resolve(null)
   // Asked together, and one failing must not hide the others: a token that has
   // expired still leaves the disk figures worth reporting.
-  const [project, health, prom] = await Promise.allSettled([
+  const results = await Promise.allSettled([
     token ? get(`${MGMT}/projects/${p.ref}`, bearer, timeout).then((r) => r.json()) : skipped,
     token ? get(`${MGMT}/projects/${p.ref}/health?services=${services}`, bearer, timeout).then((r) => r.json()) : skipped,
     p.serviceKey
@@ -135,16 +172,24 @@ export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig): P
           { Authorization: `Basic ${Buffer.from(`service_role:${p.serviceKey}`).toString("base64")}` },
           timeout,
         ).then((r) => r.text())
-      : skipped,
+      : get(`${MGMT}/projects/${p.ref}/analytics/metrics`, { Authorization: bearer.Authorization }, timeout).then((r) => r.text()),
+    slow && token ? get(`${MGMT}/projects/${p.ref}/advisors/security`, bearer, timeout).then((r) => r.json()) : skipped,
+    slow && token ? get(`${MGMT}/projects/${p.ref}/database/backups`, bearer, timeout).then((r) => r.json()) : skipped,
   ])
+  const [project, health, prom, advisors, backups] = results
 
-  const results = [project, health, prom]
+  // Metrics, advisors and backups each need their own permission. Going without
+  // one is a choice the page explains, not a fault. The hourly two never warn:
+  // the page says how old their last answer is.
+  const gap = (r: PromiseSettledResult<any>) => (r.status === "rejected" ? gapOf(r.reason) : null)
+  const metricsGap = gap(prom)
   const errors = results
+    .slice(0, metricsGap ? 2 : 3)
     .filter((r): r is PromiseRejectedResult => r.status === "rejected")
     .map((r) => String(r.reason?.message || r.reason).slice(0, 160))
   const value = <T>(r: PromiseSettledResult<T>) => (r.status === "fulfilled" ? r.value : null)
   const proj: any = value(project)
-  const got = results.filter((r) => r.status === "fulfilled" && r.value != null).length
+  const got = results.slice(0, 3).filter((r) => r.status === "fulfilled" && r.value != null).length
   if (!got) return { ...base, reachable: false, error: errors[0] || "no response" }
 
   const healthList: any[] = Array.isArray(value(health)) ? (value(health) as any[]) : []
@@ -158,11 +203,15 @@ export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig): P
     pgVersion: proj?.database?.version ?? null,
     services: healthList.map((s) => ({
       name: String(s?.name ?? "unknown"),
-      healthy: s?.healthy === true,
+      // Supabase deprecated `healthy` in favour of `status`.
+      healthy: s?.status ? s.status === "ACTIVE_HEALTHY" : s?.healthy === true,
       status: String(s?.status ?? "UNKNOWN"),
       error: s?.error ? String(s.error).slice(0, 160) : undefined,
     })),
     metrics: promText ? pickMetrics(parseProm(promText)) : null,
+    metricsGap: metricsGap ?? undefined,
+    advisors: value(advisors) ? foldAdvisors((value(advisors) as any).lints, now) : gap(advisors) ? { at: now, gap: gap(advisors) } : undefined,
+    backup: value(backups) ? foldBackups(value(backups), now) : gap(backups) ? { at: now, gap: gap(backups) } : undefined,
     // A source that was configured and failed. The report is partial, and the
     // server says so instead of showing a green tile with half its figures.
     errors,
@@ -174,6 +223,8 @@ export async function collectProject(p: SupabaseProject, cfg: SupabaseConfig): P
 
 export function createSupabasePlugin() {
   let refreshTimer: any = null
+  /** When each project was last asked for its advisor findings and backups. */
+  const slowAt = new Map<string, number>()
 
   const refreshFn = async (plugin: MonitoringPluginBase): Promise<void> => {
     const cfg = (plugin.config || {}) as SupabaseConfig
@@ -187,7 +238,9 @@ export function createSupabasePlugin() {
     for (const p of projects) {
       const uid = `supabase-${p.ref}`
       try {
-        await plugin.send(await collectProject(p, cfg), uid)
+        const slow = Date.now() - (slowAt.get(p.ref) ?? 0) >= 3600000
+        if (slow) slowAt.set(p.ref, Date.now())
+        await plugin.send(await collectProject(p, cfg, slow), uid)
       } catch (e: any) {
         await plugin.send(
           { kind: "supabase", ref: p.ref, name: p.name || p.ref, reachable: false, error: String(e?.message || e).slice(0, 200), timestamp: Date.now() },
