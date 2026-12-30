@@ -1,6 +1,6 @@
 // Run: bun test/supabase.check.ts
 import assert from "node:assert/strict"
-import { parseProm, pickMetrics } from "../plugins/monitoring/SupabasePlugin.ts"
+import { collectProject, foldAdvisors, foldBackups, parseProm, pickMetrics } from "../plugins/monitoring/SupabasePlugin.ts"
 
 const text = `# HELP node_filesystem_size_bytes Filesystem size in bytes.
 # TYPE node_filesystem_size_bytes gauge
@@ -30,5 +30,27 @@ assert.equal(m.maxConnections, 60)
 // An absent series is "not measured", never zero.
 assert.equal(m.dbSizeBytes, null)
 assert.equal(pickMetrics([]).diskPct, null)
+
+const cpu = pickMetrics(parseProm('node_cpu_seconds_total{cpu="0",mode="idle"} 90.5\nnode_cpu_seconds_total{cpu="0",mode="iowait"} 1\nnode_cpu_seconds_total{cpu="0",mode="user"} 8.5\n'))
+assert.deepEqual([cpu.cpuTotalSec, cpu.cpuIdleSec, m.cpuTotalSec], [100, 91.5, null])
+
+const lint = (name: string, level: string, table: string) => ({ name, title: name, level, categories: ["SECURITY"], metadata: { type: "table", name: table } })
+assert.deepEqual(foldAdvisors([lint("mutable", "WARN", "f"), lint("rls", "ERROR", "a"), lint("rls", "ERROR", "b"), lint("note", "INFO", "c")], 5).findings.map((f: any) => [f.name, f.count, f.items]), [["rls", 2, ["a", "b"]], ["mutable", 1, ["f"]]])
+assert.equal(foldBackups({ backups: [{ status: "FAILED", inserted_at: "2026-12-27T00:00:00Z" }] }, 1).last, null)
+
+// The access token alone reads the figures; a permission it lacks is not a fault.
+let refuse = false
+globalThis.fetch = (async (url: any) => {
+  const u = String(url)
+  if (u.endsWith("/analytics/metrics")) return new Response(refuse ? "" : text, { status: refuse ? 403 : 200 })
+  if (u.includes("/health")) return Response.json([{ name: "db", status: "ACTIVE_HEALTHY" }])
+  if (u.endsWith("/security") || u.endsWith("/backups")) return new Response("", { status: 403 })
+  return Response.json({ status: "ACTIVE_HEALTHY", name: "shop" })
+}) as any
+const got = await collectProject({ ref: "abc", accessToken: "t" }, {}, true)
+assert.deepEqual([got.metrics.diskPct, got.services[0].healthy, got.errors, got.advisors.gap, got.backup.gap], [75, true, [], "permission", "permission"])
+refuse = true
+const without = await collectProject({ ref: "abc", accessToken: "t" }, {})
+assert.deepEqual([without.metrics, without.metricsGap, without.errors, without.advisors], [null, "permission", [], undefined])
 
 console.log("supabase.check ok")
